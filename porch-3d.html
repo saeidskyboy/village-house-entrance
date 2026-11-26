@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Village house — entrance porch options B / C / D (3D)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; font-family: system-ui, sans-serif; background: #dfe9f2; }
+  #ui { position: absolute; top: 10px; left: 10px; z-index: 2; background: rgba(255,255,255,.93); padding: 10px 12px;
+        border-radius: 8px; box-shadow: 0 2px 8px rgba(0,0,0,.2); font-size: 13px; max-width: 360px; }
+  #ui h1 { font-size: 15px; margin: 0 0 4px; }
+  #ui .sub { color: #555; margin-bottom: 6px; }
+  #ui button { margin: 2px 2px 2px 0; padding: 4px 9px; cursor: pointer; border: 1px solid #999; border-radius: 4px; background: #fff; }
+  #ui button.on { background: #c0392b; color: #fff; border-color: #c0392b; }
+  #ui label { display: inline-block; margin: 4px 8px 0 0; }
+  #ui .hint { color: #777; margin-top: 6px; font-size: 12px; }
+  .lbl { background: rgba(255,255,255,.9); border: 1px solid #c0392b; border-radius: 4px; padding: 1px 5px;
+         font-size: 12px; font-weight: 600; color: #222; white-space: nowrap; pointer-events: none; }
+  .lbl.out { border-color: #4e7d4a; }
+  .lbl.ctx { border-color: #888; color: #555; font-weight: 500; }
+  .lbl.warn { border-color: #e67e22; background: #fff1e0; }
+  .lbl.good { border-color: #27ae60; background: #eafaf0; }
+  .lbl.view { border-color: #1e8449; color: #1e8449; }
+  #ui .row { margin-bottom: 4px; }
+  .lbl.dim { border: none; background: rgba(255,255,255,.75); font-weight: 700; }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="ui">
+  <h1 id="title"></h1>
+  <div class="sub" id="sub"></div>
+  <div class="row"><button id="o-b">B · Closed porch</button><button id="o-c">C · Corner porch</button><button id="o-d">D · Veranda + glass lobby</button></div>
+  <button id="v-3d">3D</button><button id="v-cut">Cutaway</button><button id="v-plan">Cut plan</button><br>
+  <label><input type="checkbox" id="roof" checked> roofs</label>
+  <label><input type="checkbox" id="labels" checked> labels</label><br>
+  <label>Cut height <input type="range" id="cut" min="0.3" max="4" step="0.05" value="4"> <b id="cutv">off</b></label>
+  <div class="hint">Drag = rotate · right-drag = pan · wheel = zoom</div>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer.js';
+
+// Plan coordinates in metres: x along the facade (end wall on the right), y = 0 at the inner face of the
+// house facade (outside is negative y), z = height above the finished floor. Three.js: (x, z, -y).
+const PLINTH = 0.45, G = -PLINTH;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#dfe9f2');
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+const labelRenderer = new CSS2DRenderer();
+labelRenderer.setSize(innerWidth, innerHeight);
+Object.assign(labelRenderer.domElement.style, { position: 'absolute', top: '0', pointerEvents: 'none' });
+document.body.appendChild(labelRenderer.domElement);
+
+scene.add(new THREE.HemisphereLight('#ffffff', '#b9a887', 1.4));
+const sun = new THREE.DirectionalLight('#fff6e0', 2.2);
+sun.position.set(-6, 12, 9);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -9, right: 9, top: 9, bottom: -9, near: 1, far: 40 });
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+const caps = new THREE.Group();
+scene.add(caps);
+// Each design option (and the shared context house) has its own groups: g = geometry, r = roofs,
+// l = labels, v = plan-only overlays (view fan).
+const groups = {};
+let cur;
+function mkGroup(k) {
+  const o = { g: new THREE.Group(), r: new THREE.Group(), l: new THREE.Group(), v: new THREE.Group() };
+  scene.add(o.g, o.r, o.l, o.v); groups[k] = o; return (cur = o);
+}
+const solids = [];  // solids that get a cap where the cut plane slices them
+const mats = {};
+const mat = (c, o = {}) => mats[c + JSON.stringify(o)] ||=
+  new THREE.MeshStandardMaterial({ color: c, roughness: 0.85, side: THREE.DoubleSide, ...o });
+
+function addMesh(geo, c, { roof = false, wall = false, o = {} }, capGeo) {
+  const m = new THREE.Mesh(geo, mat(c, o));
+  m.castShadow = !o.transparent; m.receiveShadow = true;
+  (roof ? cur.r : cur.g).add(m);
+  if (!roof && !o.transparent) solids.push({ grp: cur.g, geo: capGeo,
+    c: wall ? '#6e5223' : m.material.color.clone().multiplyScalar(0.8) });
+  return m;
+}
+// rotated box in plan: centre (cx, cy), length w along angle ang, thickness d
+function prism(cx, cy, w, d, ang, z0, z1, c, opts = {}) {
+  const m = addMesh(new THREE.BoxGeometry(w, z1 - z0, d), c, opts,
+    { z0, z1, make: () => new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2).rotateY(ang).translate(cx, 0, -cy) });
+  m.position.set(cx, (z0 + z1) / 2, -cy); m.rotation.y = ang;
+  return m;
+}
+const box = (x0, x1, y0, y1, z0, z1, c, opts) => prism((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0, 0, z0, z1, c, opts);
+const seg = (xa, ya, xb, yb, t, z0, z1, c, opts) =>
+  prism((xa + xb) / 2, (ya + yb) / 2, Math.hypot(xb - xa, yb - ya), t, Math.atan2(yb - ya, xb - xa), z0, z1, c, opts);
+function poly(pts, z0, z1, c, opts = {}) {
+  const s = new THREE.Shape(pts.map(([x, y]) => new THREE.Vector2(x, y)));
+  const geo = new THREE.ExtrudeGeometry(s, { depth: z1 - z0, bevelEnabled: false }).rotateX(-Math.PI / 2).translate(0, z0, 0);
+  return addMesh(geo, c, opts, { z0, z1, make: () => new THREE.ShapeGeometry(s).rotateX(-Math.PI / 2) });
+}
+function label(text, x, y, z, cls = '', grp = cur.l) {
+  const d = document.createElement('div'); d.className = 'lbl ' + cls; d.textContent = text;
+  const o = new CSS2DObject(d); o.position.set(x, z, -y); grp.add(o);
+}
+// plan-only overlay: what a person at the middle of the wide window sees to the right (0° = straight out)
+function viewFan(limitDeg, text) {
+  const V = [-1.7, -0.2], R = 6.5, pts = [new THREE.Vector2(...V)];
+  for (let a = -45; a <= limitDeg; a += 1) {
+    const r = a * Math.PI / 180; pts.push(new THREE.Vector2(V[0] + R * Math.sin(r), V[1] - R * Math.cos(r)));
+  }
+  const m = new THREE.Mesh(new THREE.ShapeGeometry(new THREE.Shape(pts)).rotateX(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ color: '#27ae60', transparent: true, opacity: 0.2, depthTest: false, side: THREE.DoubleSide }));
+  m.position.y = 0.1; m.renderOrder = 5; cur.v.add(m);
+  const r = limitDeg * Math.PI / 180, e = [V[0] + R * Math.sin(r), V[1] - R * Math.cos(r)];
+  const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(V[0], 0.1, -V[1]), new THREE.Vector3(e[0], 0.1, -e[1])]),
+    new THREE.LineBasicMaterial({ color: '#1e8449', depthTest: false }));
+  ln.renderOrder = 6; cur.v.add(ln);
+  label(text, V[0] + 4.2 * Math.sin(r), V[1] - 4.2 * Math.cos(r), 0.1, 'view', cur.v);
+}
+
+const BRICK = '#c9a35a', CONC = '#a9a9a9', BLOCK = '#9d9d9d', GLASS = '#9cc8e0', WOOD = '#a8743f',
+      WOOD2 = '#c48b52', DOOR = '#7b4a22';
+const glass = { o: { transparent: true, opacity: 0.35, roughness: 0.1 } };
+
+// ---------------------------------------------------------------- site + existing house (context, shared)
+mkGroup('ctx');
+const ground = box(-9, 8, -9, 9, G - 0.05, G, '#e3d5b5'); ground.castShadow = false;
+box(-4.4, 3.2, -0.2, 5, G, 0, BLOCK);                                  // house plinth
+box(-4.4, 3.0, 0, 5, 0, 0.01, '#d9d6cf');                              // house floor
+box(-4.4, -4.0, -0.2, 0, G, 3.0, CONC, { wall: true });               // middle column
+box(-4.0, -3.2, -0.2, 0, 0, 3.0, BRICK, { wall: true });
+box(-3.2, -0.2, -0.2, 0, 0, 0.6, BRICK, { wall: true });              // window sill
+box(-3.2, -0.2, -0.2, 0, 2.5, 3.0, BRICK, { wall: true });            // window head
+box(-3.2, -0.2, -0.12, -0.08, 0.6, 2.5, GLASS, glass);                 // existing wide window
+for (const x of [-2.2, -1.2]) box(x - 0.03, x + 0.03, -0.14, -0.06, 0.6, 2.5, '#555');
+box(-0.2, 1.0, -0.2, 0, 0, 3.0, BRICK, { wall: true });               // pier between window and door
+box(1.0, 2.0, -0.2, 0, 2.15, 3.0, BRICK, { wall: true });             // door head
+box(2.0, 2.7, -0.2, 0, 0, 3.0, BRICK, { wall: true });                // narrow pier
+box(2.7, 3.2, -0.2, 0, G, 3.0, CONC, { wall: true });                 // corner column
+box(3.0, 3.2, 0, 5, 0, 3.0, BRICK, { wall: true });                   // end wall
+box(-4.6, 3.35, -1.2, 5.2, 3.0, 3.35, CONC, { roof: true });       // roof slab with ~1 m overhang
+// existing door, now the INNER door of the porch: kept closed (one door shut at a time)
+box(1.02, 1.98, -0.13, -0.07, 0, 2.13, DOOR);
+box(1.2, 1.8, -0.15, -0.05, 1.3, 1.95, GLASS, glass);
+
+label('Existing wide window → main room', -1.7, -0.3, 2.75, 'ctx');
+label('House (main room)', -1.8, 2.5, 0.1, 'ctx');
+
+// ================================================================ OPTION B: closed porch right in front of the door
+mkGroup('b');
+box(-0.3, 3.2, -3.0, -0.2, G, 0, '#8f8f8f');                           // new foundation + block plinth
+box(-0.1, 3.0, -1.75, -0.2, -0.02, 0.02, '#efe6d4');                   // clean zone (2 cm step up)
+box(2.4, 3.0, -2.8, -1.75, -0.02, 0.02, '#efe6d4');
+box(-0.1, 2.4, -2.8, -1.75, -0.04, 0.0, '#a39b8e');                    // dirty zone, porcelain tiles
+box(-0.05, 0.8, -2.72, -1.9, -0.04, 0.003, '#6b5d4f');                 // recessed coir mat well
+box(-0.1, 2.4, -1.77, -1.73, 0.0, 0.025, '#c0392b');                   // shoes-off line / step edge
+
+box(-0.3, -0.1, -3.0, -2.75, 0, 2.8, BRICK, { wall: true });          // left wall with outer door
+box(-0.3, -0.1, -1.8, -0.2, 0, 2.8, BRICK, { wall: true });
+box(-0.3, -0.1, -2.75, -1.8, 2.15, 2.8, BRICK, { wall: true });
+box(-0.3, 0.9, -3.0, -2.8, 0, 2.8, BRICK, { wall: true });            // front wall with window
+box(2.3, 3.2, -3.0, -2.8, 0, 2.8, BRICK, { wall: true });
+box(0.9, 2.3, -3.0, -2.8, 0, 1.0, BRICK, { wall: true });
+box(0.9, 2.3, -3.0, -2.8, 2.1, 2.8, BRICK, { wall: true });
+box(0.9, 2.3, -2.92, -2.88, 1.0, 2.1, GLASS, glass);
+box(1.57, 1.63, -2.94, -2.86, 1.0, 2.1, '#555');
+box(0.75, 2.45, -3.35, -3.0, 2.2, 2.26, '#777');                       // sun shade over the window
+box(3.0, 3.2, -3.0, -0.2, 0, 2.8, BRICK, { wall: true });             // right wall, flush with end wall
+box(-0.4, 3.3, -3.1, -0.2, 2.8, 3.0, '#bfb8aa', { roof: true });    // new insulated roof under the overhang
+box(-0.4, 3.3, -3.12, -3.06, 2.6, 2.8, '#bfb8aa', { roof: true });  // fascia / drip edge
+
+// outer door, open 90° inward, parked against the front wall
+box(-0.1, 0.85, -2.78, -2.72, 0, 2.13, DOOR);
+box(0.6, 0.66, -2.71, -2.68, 0.95, 1.05, '#d4af37');
+
+// ---------------------------------------------------------------- furniture
+box(2.4, 3.0, -2.8, -0.45, 0, 2.4, WOOD);                              // wardrobe, 3 sliding doors
+for (const y of [-2.02, -1.23]) box(2.38, 2.41, y - 0.01, y + 0.01, 0.05, 2.35, '#4a2f15');
+box(2.4, 3.0, -2.8, -0.45, 2.4, 2.78, WOOD2);                          // top box
+box(0.9, 2.3, -2.8, -2.35, 0, 0.42, WOOD2);                            // bench with shoe drawers
+for (const x of [1.25, 1.6, 1.95]) box(x - 0.01, x + 0.01, -2.36, -2.34, 0.04, 0.38, '#6b4a26');
+box(0.9, 2.3, -2.8, -2.35, 0.42, 0.5, '#6d8fb3');                      // cushion
+box(-0.1, 0.25, -1.65, -0.35, 0, 2.2, '#f4f1ea');                      // tall shoe cabinet
+for (let k = 1; k < 6; k++) box(0.25, 0.26, -1.63, -0.37, k * 0.37 - 0.005, k * 0.37 + 0.005, '#999');
+box(0.35, 0.95, -0.25, -0.2, 1.68, 1.74, '#5a3b1c');                   // coat hooks on the old facade
+for (const x of [0.42, 0.57, 0.72, 0.87]) box(x - 0.015, x + 0.015, -0.33, -0.25, 1.6, 1.7, '#5a3b1c');
+box(2.06, 2.36, -0.23, -0.2, 0.95, 1.9, '#e6f2f7', { o: { roughness: 0.05, metalness: 0.3 } });  // mirror
+for (const [x, y] of [[0.15, -2.5], [0.27, -2.5], [1.2, -2.2], [1.32, -2.2]])                  // shoes
+  box(x, x + 0.09, y, y + 0.27, 0, 0.08, '#3d3d3d');
+const lamp = box(1.2, 1.6, -1.7, -1.3, 2.76, 2.79, '#fff3c4', { o: { emissive: '#ffe08a', emissiveIntensity: 1 } });
+
+// ---------------------------------------------------------------- outside: landing, steps, light
+box(-1.5, -0.3, -3.0, -1.6, G, -0.02, '#d2d2d2');                      // landing (3 risers ≈ 15 cm)
+box(-1.8, -1.5, -3.0, -1.6, G, -0.17, '#e4e4e4');
+box(-2.1, -1.8, -3.0, -1.6, G, -0.32, '#e4e4e4');
+box(-1.4, -1.15, -1.78, -1.63, -0.02, 0.06, '#555');                   // boot scraper
+box(-0.36, -0.3, -1.65, -1.5, 2.15, 2.35, '#ffe08a', { o: { emissive: '#ffd060', emissiveIntensity: 0.8 } });
+
+// ---------------------------------------------------------------- labels
+label('Outer door 95 cm, insulated', -0.6, -2.3, 2.45);
+label('Existing door → inner door (seals + closer)', 1.5, 0.45, 2.35);
+label('Wardrobe 60 cm, sliding doors', 2.7, -1.6, 2.95);
+label('Bench + shoe drawers', 1.6, -2.55, 0.7);
+label('Window + sun shade', 1.6, -3.2, 2.45);
+label('Tall shoe cabinet', 0.08, -1.0, 2.35);
+label('Coat hooks', 0.65, -0.3, 1.9);
+label('Mirror', 2.2, -0.5, 1.45);
+label('Mat well (dirty zone)', 0.4, -2.3, 0.1);
+label('Shoes-off line, 2 cm step', 1.2, -1.6, 0.1);
+label('Landing + 3 steps', -1.6, -2.3, 0.05, 'out');
+label('Boot scraper', -1.3, -1.45, 0.1, 'out');
+label('New foundation + 45 cm plinth', 2.9, -3.4, -0.2, 'out');
+label('⚠ Side wall next to the wide window blocks the view', -0.9, -1.0, 1.3, 'warn');
+viewFan(27, 'View open only to ~27° right');
+label('3.5 m outside', 0.9, -3.75, -0.4, 'dim');
+label('2.8 m', 3.55, -1.6, -0.4, 'dim');
+
+// ================================================================ OPTION C: corner porch, shifted toward the gable end
+// Left wall starts 1 m right of the wide window; the corner facing the window is cut at 45° and glazed.
+mkGroup('c');
+poly([[0.8, -0.2], [0.8, -1.2], [2.0, -2.4], [4.6, -2.4], [4.6, 0], [3.2, 0], [3.2, -0.2]], G, -0.06, '#8f8f8f');
+poly([[1.0, -0.2], [4.4, -0.2], [4.4, -2.2], [3.2, -2.2], [3.2, -1.4], [1.283, -1.4], [1.0, -1.117]], -0.06, 0.02, '#efe6d4');
+poly([[1.283, -1.4], [3.2, -1.4], [3.2, -2.2], [2.083, -2.2]], -0.06, 0.0, '#a39b8e');   // dirty zone
+box(2.15, 3.0, -2.15, -1.5, -0.06, 0.004, '#6b5d4f');                   // mat well
+box(1.283, 3.22, -1.42, -1.38, 0.0, 0.025, '#c0392b');                 // shoes-off line
+box(3.18, 3.22, -2.2, -1.4, 0.0, 0.025, '#c0392b');
+// walls
+box(0.8, 1.0, -1.2, -0.2, 0, 2.8, BRICK, { wall: true });              // short left wall, 1 m from the window
+const CH = [[0.84, -1.1], [2.1, -2.36]];                                // 45° glazed corner
+seg(...CH[0], ...CH[1], 0.2, 0, 0.9, BRICK, { wall: true });
+seg(...CH[0], ...CH[1], 0.2, 2.4, 2.8, BRICK, { wall: true });
+seg(...CH[0], ...CH[1], 0.04, 0.9, 2.4, GLASS, glass);
+box(1.44, 1.5, -1.76, -1.7, 0.9, 2.4, '#555');
+box(1.95, 2.1, -2.4, -2.2, 0, 2.8, BRICK, { wall: true });             // front wall: outer door, window
+box(2.1, 3.05, -2.4, -2.2, 2.15, 2.8, BRICK, { wall: true });
+box(3.05, 3.3, -2.4, -2.2, 0, 2.8, BRICK, { wall: true });
+box(3.3, 4.3, -2.4, -2.2, 0, 1.0, BRICK, { wall: true });
+box(3.3, 4.3, -2.4, -2.2, 2.1, 2.8, BRICK, { wall: true });
+box(3.3, 4.3, -2.32, -2.28, 1.0, 2.1, GLASS, glass);
+box(4.3, 4.6, -2.4, -2.2, 0, 2.8, BRICK, { wall: true });
+box(4.4, 4.6, -2.2, 0, 0, 2.8, BRICK, { wall: true });                 // gable-side wall
+box(3.2, 4.4, -0.2, 0, 0, 2.8, BRICK, { wall: true });                 // back wall past the house corner
+poly([[0.7, -0.2], [0.7, -1.24], [1.96, -2.5], [4.7, -2.5], [4.7, 0.1], [3.2, 0.1], [3.2, -0.2]], 2.8, 3.0, '#bfb8aa', { roof: true });
+box(1.9, 3.45, -3.15, -2.4, 2.35, 2.45, '#777');                        // canopy over the outer door
+// outer door (closed, offset from the inner door: no straight draught line)
+box(2.12, 3.03, -2.33, -2.27, 0, 2.13, DOOR);
+box(2.4, 2.75, -2.35, -2.25, 1.2, 1.9, GLASS, glass);
+box(2.9, 2.96, -2.38, -2.34, 0.95, 1.05, '#d4af37');
+// furniture
+box(3.3, 4.4, -2.2, -1.75, 0, 0.42, WOOD2);                             // bench + shoe drawers
+for (const x of [3.67, 4.03]) box(x - 0.01, x + 0.01, -1.76, -1.74, 0.04, 0.38, '#6b4a26');
+box(3.3, 4.4, -2.2, -1.75, 0.42, 0.5, '#6d8fb3');
+box(3.8, 4.4, -1.65, -0.2, 0, 2.4, WOOD);                               // wardrobe, 2 sliding doors
+box(3.78, 3.81, -0.94, -0.92, 0.05, 2.35, '#4a2f15');
+box(3.8, 4.4, -1.65, -0.2, 2.4, 2.78, WOOD2);
+box(2.75, 3.75, -0.55, -0.2, 0, 2.2, '#f4f1ea');                        // tall shoe cabinet
+for (let k = 1; k < 6; k++) box(2.77, 3.73, -0.56, -0.55, k * 0.37 - 0.005, k * 0.37 + 0.005, '#999');
+box(2.05, 2.65, -0.25, -0.2, 1.68, 1.74, '#5a3b1c');                    // coat hooks on the narrow pier
+for (const x of [2.12, 2.27, 2.42, 2.57]) box(x - 0.015, x + 0.015, -0.33, -0.25, 1.6, 1.7, '#5a3b1c');
+box(1.0, 1.03, -1.0, -0.35, 0.95, 1.9, '#e6f2f7', { o: { roughness: 0.05, metalness: 0.3 } });  // mirror
+box(1.18, 1.42, -1.18, -0.95, 0, 0.4, '#b5651d');                       // plant in the glazed corner
+box(1.15, 1.45, -1.2, -0.92, 0.4, 0.95, '#5f8f3e');
+for (const [x, y] of [[2.3, -2.0], [2.42, -2.0]]) box(x, x + 0.09, y, y + 0.27, 0, 0.08, '#3d3d3d');
+box(2.3, 2.7, -1.4, -1.0, 2.76, 2.79, '#fff3c4', { o: { emissive: '#ffe08a', emissiveIntensity: 1 } });
+// outside
+box(1.9, 3.45, -3.3, -2.4, G, -0.02, '#d2d2d2');                        // landing + 3 steps
+box(1.9, 3.45, -3.6, -3.3, G, -0.17, '#e4e4e4');
+box(1.9, 3.45, -3.9, -3.6, G, -0.32, '#e4e4e4');
+box(3.1, 3.35, -2.75, -2.6, -0.02, 0.06, '#555');                       // boot scraper
+box(3.12, 3.24, -2.46, -2.4, 1.95, 2.15, '#ffe08a', { o: { emissive: '#ffd060', emissiveIntensity: 0.8 } });
+// labels
+label('Kept 1 m clear of the wide window', 0.3, -0.6, 2.2, 'good');
+label('45° glazed corner keeps the view open', 1.2, -1.9, 1.9, 'good');
+label('Outer door 95 cm + canopy, offset from inner door', 2.6, -3.1, 2.1);
+label('Existing door → inner door (seals + closer)', 1.5, 0.45, 2.35);
+label('Bench + shoe drawers under window', 3.85, -2.0, 0.7);
+label('Wardrobe 60 cm, sliding doors', 4.1, -0.9, 2.95);
+label('Tall shoe cabinet', 3.25, -0.4, 2.35);
+label('Coat hooks', 2.35, -0.3, 1.95);
+label('Mirror', 1.05, -0.7, 1.45);
+label('Mat well (dirty zone)', 2.6, -1.85, 0.1);
+label('Shoes-off line, 2 cm step', 2.0, -1.2, 0.1);
+label('Landing + 3 steps', 2.65, -3.5, 0.05, 'out');
+label('Extends ~1.4 m past the house corner: check site', 4.0, 0.3, 3.2, 'out');
+label('3.8 m outside', 4.1, -2.7, -0.4, 'dim');
+label('2.4 m', 4.95, -1.2, -0.4, 'dim');
+viewFan(59, 'View open to ~59° right');
+
+// ================================================================ OPTION D: shaded veranda (ayvan) + small glass lobby
+// The veranda shades the wide window; the lobby wall facing the window is glass (frosted below 1 m).
+mkGroup('d');
+const FROST = { o: { transparent: true, opacity: 0.8, roughness: 0.6 } };
+box(-4.4, 0.8, -2.8, -0.2, G, -0.06, '#8f8f8f');                         // veranda foundation
+box(-4.4, 0.8, -2.8, -0.2, -0.06, -0.02, '#d8c7a6');                     // veranda tiles
+box(0.8, 3.2, -2.6, -0.2, G, -0.06, '#8f8f8f');                          // lobby foundation
+box(1.8, 3.0, -2.4, -0.2, -0.06, 0.02, '#efe6d4');                       // lobby clean floor
+box(1.0, 1.8, -2.4, -1.75, -0.06, 0.02, '#efe6d4');
+box(1.0, 1.8, -0.7, -0.2, -0.06, 0.02, '#efe6d4');
+box(1.0, 1.8, -1.75, -0.7, -0.06, 0.0, '#a39b8e');                        // dirty zone
+box(1.03, 1.7, -1.65, -0.75, -0.06, 0.004, '#6b5d4f');                   // mat well
+box(1.78, 1.82, -1.77, -0.68, 0.0, 0.025, '#c0392b');                    // shoes-off line
+box(1.0, 1.8, -1.77, -1.73, 0.0, 0.025, '#c0392b');
+box(1.0, 1.8, -0.72, -0.68, 0.0, 0.025, '#c0392b');
+// veranda structure: one column at the house's middle column, 5 m beam, roof extends the existing slab
+box(-4.4, -4.15, -2.75, -2.5, -0.02, 2.65, CONC, { wall: true });
+box(-4.6, 0.8, -2.75, -2.5, 2.65, 3.0, CONC);
+box(-4.6, 3.35, -2.95, -1.2, 3.0, 3.22, '#bfb8aa', { roof: true });
+// lobby walls
+box(0.8, 1.0, -2.6, -2.4, 0, 3.0, CONC, { wall: true });                 // corner post
+box(0.8, 1.0, -2.6, -0.2, 2.4, 3.0, BRICK, { wall: true });              // head over the glass wall
+box(0.88, 0.92, -2.4, -1.7, 0, 1.0, '#eef3f5', FROST);                   // glass wall, frosted below 1 m
+box(0.88, 0.92, -2.4, -1.7, 1.0, 2.4, GLASS, glass);
+box(0.88, 0.92, -0.7, -0.2, 0, 1.0, '#eef3f5', FROST);
+box(0.88, 0.92, -0.7, -0.2, 1.0, 2.4, GLASS, glass);
+for (const y of [-1.7, -0.7]) box(0.85, 0.95, y - 0.05, y, 0, 2.4, '#444');
+box(0.85, 0.95, -1.65, -0.7, 2.13, 2.18, '#444');
+box(0.88, 0.92, -1.65, -0.75, 0, 2.13, GLASS, glass);                    // glass outer door (closed)
+box(0.88, 0.92, -1.65, -0.75, 2.18, 2.4, GLASS, glass);
+box(0.83, 0.87, -0.9, -0.84, 0.9, 1.1, '#d4af37');
+box(1.0, 1.1, -2.6, -2.4, 0, 3.0, BRICK, { wall: true });                // front wall with window
+box(1.1, 2.25, -2.6, -2.4, 0, 1.0, BRICK, { wall: true });
+box(1.1, 2.25, -2.6, -2.4, 2.1, 3.0, BRICK, { wall: true });
+box(1.1, 2.25, -2.52, -2.48, 1.0, 2.1, GLASS, glass);
+box(2.25, 3.2, -2.6, -2.4, 0, 3.0, BRICK, { wall: true });
+box(3.0, 3.2, -2.4, -0.2, 0, 3.0, BRICK, { wall: true });                // right wall, flush with end wall
+// lobby furniture
+box(2.4, 3.0, -2.4, -1.0, 0, 2.4, WOOD);                                 // wardrobe, mirror on one door
+box(2.4, 3.0, -2.4, -1.0, 2.4, 2.98, WOOD2);
+box(2.38, 2.41, -1.71, -1.69, 0.05, 2.35, '#4a2f15');
+box(2.37, 2.4, -1.6, -1.1, 0.9, 1.9, '#e6f2f7', { o: { roughness: 0.05, metalness: 0.3 } });
+box(2.65, 3.0, -0.95, -0.2, 0, 2.2, '#f4f1ea');                          // tall shoe cabinet
+for (let k = 1; k < 6; k++) box(2.64, 2.65, -0.93, -0.22, k * 0.37 - 0.005, k * 0.37 + 0.005, '#999');
+box(2.05, 2.55, -0.25, -0.2, 1.68, 1.74, '#5a3b1c');                     // coat hooks on the narrow pier
+for (const x of [2.12, 2.3, 2.48]) box(x - 0.015, x + 0.015, -0.33, -0.25, 1.6, 1.7, '#5a3b1c');
+box(1.05, 2.25, -2.4, -1.95, 0, 0.42, WOOD2);                            // bench + shoe drawers
+for (const x of [1.45, 1.85]) box(x - 0.01, x + 0.01, -1.96, -1.94, 0.04, 0.38, '#6b4a26');
+box(1.05, 2.25, -2.4, -1.95, 0.42, 0.5, '#6d8fb3');
+for (const [x, y] of [[1.2, -1.5], [1.32, -1.5]]) box(x, x + 0.09, y, y + 0.27, 0, 0.08, '#3d3d3d');
+box(1.6, 2.0, -1.5, -1.1, 2.96, 2.99, '#fff3c4', { o: { emissive: '#ffe08a', emissiveIntensity: 1 } });
+// veranda: wide steps, outdoor bench against the solid pier, planters, scraper, light
+box(-3.6, -0.4, -3.1, -2.8, G, -0.17, '#e4e4e4');
+box(-3.6, -0.4, -3.4, -3.1, G, -0.32, '#e4e4e4');
+box(0.0, 0.75, -0.65, -0.2, -0.02, 0.43, WOOD2);
+for (const x of [-4.1, 0.25]) { box(x, x + 0.4, -2.75, -2.45, -0.02, 0.4, '#b5651d'); box(x - 0.03, x + 0.43, -2.78, -2.42, 0.4, 0.85, '#5f8f3e'); }
+box(-0.3, -0.05, -2.75, -2.6, -0.02, 0.06, '#555');
+box(0.76, 0.8, -1.25, -1.15, 2.5, 2.7, '#ffe08a', { o: { emissive: '#ffd060', emissiveIntensity: 0.8 } });
+// labels
+label('Shaded veranda (ayvan): shades the wide window', -2.2, -1.6, 2.75, 'good');
+label('5 m beam: no column in front of the window', -1.7, -2.7, 2.5);
+label('Glass lobby wall: frosted below 1 m, clear above', 0.6, -2.95, 2.6, 'good');
+label('Glass outer door 90 cm (90° to inner door)', -0.1, -1.25, 1.6);
+label('Existing door → inner door (seals + closer)', 1.5, 0.45, 2.35);
+label('Wardrobe 60 cm, mirror door', 2.7, -1.7, 3.1);
+label('Tall shoe cabinet', 2.8, -0.6, 2.35);
+label('Coat hooks', 2.3, -0.3, 1.95);
+label('Bench + shoe drawers', 1.65, -2.2, 0.7);
+label('Mat well (dirty zone)', 1.4, -1.2, 0.1);
+label('Outdoor bench (sit, brush off dust)', 0.35, -0.45, 0.2, 'out');
+label('Wide steps, 3 × 15 cm', -2.0, -3.25, -0.1, 'out');
+label('Veranda ≈ 5.2 × 2.4 m', -1.8, -3.8, -0.4, 'dim');
+label('Lobby ≈ 2.0 × 2.2 m inside', 2.0, -3.0, -0.4, 'dim');
+viewFan(46, 'Open to ~46° right, then through glass');
+
+// ---------------------------------------------------------------- cut plane + caps
+const cutPlane = new THREE.Plane(new THREE.Vector3(0, -1, 0), 99);
+const capMats = {};
+const capMat = c => capMats[new THREE.Color(c).getHexString()] ||= new THREE.MeshBasicMaterial({ color: c, side: THREE.DoubleSide });
+let cutH = 4;
+function setCut(h) {
+  cutH = h;
+  const on = h < 3.95;
+  cutPlane.constant = on ? h : 99;
+  renderer.clippingPlanes = on ? [cutPlane] : [];
+  document.getElementById('cutv').textContent = on ? h.toFixed(2) + ' m' : 'off';
+  document.getElementById('cut').value = on ? h : 4;
+  caps.clear();
+  if (!on) return;
+  for (const s of solids) {
+    if (!s.grp.visible || h <= s.geo.z0 || h >= s.geo.z1) continue;
+    const m = new THREE.Mesh(s.geo.make(), capMat(s.c));
+    m.position.y = h - 0.003;
+    caps.add(m);
+  }
+}
+
+// ---------------------------------------------------------------- options, cameras, views
+const OPTS = {
+  b: { title: 'Option B: closed porch in front of the door',
+       sub: '≈ 3.1 × 2.6 m inside ≈ 8 m². ⚠ Its side wall stands right next to the wide window and blocks the view to the right.',
+       plan: { cx: -0.6, cy: -1.2, half: 3.1 }, v3d: [[-5.5, 4.2, 8.5], [0.8, 1.0, 1.4]], vcut: [[-3.0, 7.5, 6.5], [1.3, 0.6, 1.5]] },
+  c: { title: 'Option C: corner porch with a 45° glazed corner',
+       sub: '≈ 3.4 × 2.0 m inside ≈ 6.5 m². Shifted toward the gable end, 1 m clear of the window. Needs ~1.4 m of free ground past the house corner.',
+       plan: { cx: 1.6, cy: -1.7, half: 3.0 }, v3d: [[-4.5, 4.2, 8.8], [2.0, 1.0, 1.4]], vcut: [[-1.2, 7.5, 6.5], [2.6, 0.6, 1.3]] },
+  d: { title: 'Option D: shaded veranda + small glass lobby',
+       sub: 'Lobby ≈ 2.0 × 2.2 m ≈ 4.4 m²; veranda ≈ 5.2 × 2.4 m. Glass wall faces the window; the veranda shades the big glass. Three layers: veranda → lobby → house.',
+       plan: { cx: -0.7, cy: -1.4, half: 3.0 }, v3d: [[-6.5, 4.6, 9.5], [-0.6, 1.0, 1.5]], vcut: [[-4.5, 8.5, 7.5], [-0.2, 0.6, 1.4]] },
+};
+const persp = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 200);
+const ortho = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
+let camera = persp, opt = 'b', view = '3d';
+const controls = new OrbitControls(persp, renderer.domElement);
+controls.enableDamping = true;
+function fitOrtho() {
+  const a = innerWidth / innerHeight, h = OPTS[opt].plan.half;
+  Object.assign(ortho, { left: -h * a, right: h * a, top: h, bottom: -h });
+  ortho.updateProjectionMatrix();
+}
+function applyVis() {
+  const lab = document.getElementById('labels').checked, roofOn = document.getElementById('roof').checked;
+  for (const [k, o] of Object.entries(groups)) {
+    const on = k === 'ctx' || k === opt;
+    o.g.visible = on; o.r.visible = on && roofOn; o.v.visible = on && view === 'plan';
+    o.l.traverse(x => { if (x.isCSS2DObject) x.visible = on && lab; });
+    o.v.traverse(x => { if (x.isCSS2DObject) x.visible = on && lab && view === 'plan'; });
+  }
+}
+function setView(v) {
+  view = v;
+  for (const id of ['3d', 'cut', 'plan']) document.getElementById('v-' + id).classList.toggle('on', id === v);
+  const roofBox = document.getElementById('roof'), O = OPTS[opt];
+  sun.castShadow = v !== 'plan';
+  if (v === 'plan') {
+    camera = ortho; fitOrtho();
+    ortho.position.set(O.plan.cx, 30, -O.plan.cy); ortho.up.set(0, 0, -1); ortho.zoom = 1;
+    controls.object = ortho; controls.target.set(O.plan.cx, 0, -O.plan.cy);
+    controls.enableRotate = false; ortho.lookAt(controls.target); ortho.updateProjectionMatrix();
+  } else {
+    camera = persp; controls.object = persp; controls.enableRotate = true;
+    persp.up.set(0, 1, 0);
+    const [p, t] = v === '3d' ? O.v3d : O.vcut;
+    persp.position.set(...p); controls.target.set(...t);
+    roofBox.checked = v === '3d';
+  }
+  applyVis();
+  setCut(v === 'plan' ? 1.2 : 4);
+  controls.update();
+}
+function setOpt(k) {
+  opt = k;
+  for (const id of Object.keys(OPTS)) document.getElementById('o-' + id).classList.toggle('on', id === k);
+  document.getElementById('title').textContent = OPTS[k].title;
+  document.getElementById('sub').textContent = OPTS[k].sub;
+  setView(view);
+}
+for (const k of Object.keys(OPTS)) document.getElementById('o-' + k).onclick = () => setOpt(k);
+for (const v of ['3d', 'cut', 'plan']) document.getElementById('v-' + v).onclick = () => setView(v);
+document.getElementById('roof').onchange = applyVis;
+document.getElementById('labels').onchange = applyVis;
+document.getElementById('cut').oninput = e => setCut(parseFloat(e.target.value));
+
+addEventListener('resize', () => {
+  persp.aspect = innerWidth / innerHeight; persp.updateProjectionMatrix(); fitOrtho();
+  renderer.setSize(innerWidth, innerHeight); labelRenderer.setSize(innerWidth, innerHeight);
+});
+
+const q = new URLSearchParams(location.search);
+if (q.has('nolabels')) document.getElementById('labels').checked = false;
+view = q.get('view') || '3d';
+setOpt(q.get('opt') || 'b');
+renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); labelRenderer.render(scene, camera); });
+</script>
+</body>
+</html>
